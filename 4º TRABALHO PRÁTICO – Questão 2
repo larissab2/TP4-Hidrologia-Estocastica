@@ -1,0 +1,193 @@
+###############################################################################
+# 4º TRABALHO PRÁTICO – EHR806 Hidrologia Estocástica – Questão 2
+# 1000 séries sintéticas (vazões anuais Log-Normal + desagregação pelo método dos fragmentos),
+# volume útil de cada série, probabilidade de falha e quantil excedido com 5%.
+# Estação 40100000 – Porto Andorinhas  |  set.seed(13679821)
+###############################################################################
+rm(list = ls())
+suppressMessages({ library(tseries); library(MASS) })
+set.seed(13679821)
+
+# ---- 1) Dados (mesmos da Questão 1) -------------------------------------------
+arq_qm <- if (interactive()) file.choose() else "QM.csv"       # escolher o arquivo QM.csv
+QM <- read.csv(arq_qm, header = TRUE, sep = ";")
+Q      <- as.matrix(QM[, c("Jan","Fev","Mar","Abr","Mai","Jun","Jul","Ago","Set","Out","Nov","Dez")])
+anos   <- nrow(Q); Qcol <- as.vector(t(Q)); nmeses <- length(Qcol)
+Emm    <- c(150,135,143,122,109,97,113,145,156,163,153,145)    # evaporação (mm/mês), jan..dez
+area   <- 250 * 1e6; dt <- 30.4 * 24 * 3600
+
+volume_util <- function(Qliq, Qreg, dt = 30.4 * 24 * 3600) {   # simulação do reservatório (igual à Questão 1)
+  s <- 0; mn <- 0
+  for (x in Qliq) { s <- min(0, s + (x - Qreg) * dt / 1e6); if (s < mn) mn <- s }
+  -mn
+}
+Qliq     <- Qcol - rep(Emm, times = anos) / 1000 * area / dt
+Qreg     <- 0.75 * mean(Qliq)                                  # demanda: 75% da afluência líquida OBSERVADA
+VU.hist  <- volume_util(Qliq, Qreg)
+cat("Demanda:", round(Qreg, 2), "m3/s | VU série histórica:", round(VU.hist, 1), "Hm3\n")
+
+# ---- 2) Série anual por ano hidrológico (setembro a agosto) -------------------
+M    <- matrix(Qcol[9:(nmeses - 4)], ncol = 12, byrow = TRUE)  # 40 anos hidrológicos; colunas: set, out, ..., ago
+colnames(M) <- c("Set","Out","Nov","Dez","Jan","Fev","Mar","Abr","Mai","Jun","Jul","Ago")
+nah  <- nrow(M)                                                # 40
+Qah  <- rowMeans(M)                                            # vazão média anual (m³/s)
+Emm_ah <- Emm[c(9:12, 1:8)]                                    # evaporação na ordem set..ago
+
+cat("\n--- Série anual (ano hidrológico) ---\n")
+cat("n =", nah, "| média =", round(mean(Qah), 2), "| dp =", round(sd(Qah), 2),
+    "| assimetria =", round(mean((Qah - mean(Qah))^3) / sd(Qah)^3, 3),
+    "| r1 =", round(acf(Qah, plot = FALSE)$acf[2], 3), "\n")
+print(shapiro.test(Qah)); print(shapiro.test(log(Qah)))
+print(kpss.test(Qah)); print(Box.test(Qah, lag = 5, type = "Ljung-Box"))
+
+# ---- 3) Seleção do modelo anual (ln da vazão anual) -----------------------------
+Y  <- log(Qah)
+sel <- NULL
+for (p in 0:2) for (q in 0:2) {
+  f <- arima(Y - mean(Y), order = c(p, 0, q), include.mean = FALSE); k <- p + q + 1
+  sel <- rbind(sel, data.frame(modelo = paste0("ARMA(", p, ",", q, ")"), AIC = AIC(f), BIC = BIC(f),
+                               AICc = AIC(f) + 2 * k * (k + 1) / (nah - k - 1)))
+}
+sel <- sel[order(sel$AICc), ]; print(sel, digits = 5)
+f1 <- arima(Y - mean(Y), order = c(1, 0, 0), include.mean = FALSE)
+cat("AR(1): phi =", round(coef(f1), 3), " erro-padrão =", round(sqrt(f1$var.coef), 3), "\n")
+# Conclusão: phi do AR(1) não é significativo (phi/erro-padrão < 1,96) e o BIC é mínimo no ruído branco;
+# o ARMA(2,2) tem AICc só ~0,3 menor, diferença irrelevante para 5 parâmetros em 40 anos -> ln(Q) ~ Normal independente
+mu.ln <- mean(Y); sd.ln <- sd(Y)                               # parâmetros da Log-Normal
+cat("Log-Normal: média(ln) =", round(mu.ln, 4), " dp(ln) =", round(sd.ln, 4), "\n")
+
+# ---- 4) Método dos fragmentos ---------------------------------------------------
+frag   <- M / rowSums(M)                                       # fragmento f[i,j] = Q[i,j] / soma dos 12 meses
+ordem  <- order(Qah); Qord <- Qah[ordem]
+limites <- (Qord[-1] + Qord[-nah]) / 2                          # limites das classes (ponto médio entre vazões ordenadas)
+desagrega <- function(qanual) {                                # vazão anual (m³/s) -> 12 vazões mensais (set..ago)
+  k <- ordem[findInterval(qanual, limites) + 1]                # classe da vazão anual -> ano histórico correspondente
+  12 * qanual * frag[k, ]                                      # soma dos meses = 12 x vazão média anual
+}
+
+# ---- 5) Geração das 1000 séries sintéticas e volumes úteis ------------------------
+nss <- 1000
+Qano.sint <- matrix(NA, nss, nah)                              # vazões anuais sintéticas
+Qmes.sint <- array(NA, c(nss, nah, 12))                        # vazões mensais sintéticas
+VU.sint   <- numeric(nss)
+for (i in 1:nss) {
+  qa <- exp(rnorm(nah, mu.ln, sd.ln))                          # 40 vazões anuais Log-Normal
+  Qano.sint[i, ] <- qa
+  for (v in 1:nah) Qmes.sint[i, v, ] <- desagrega(qa[v])
+  serie <- as.vector(t(Qmes.sint[i, , ]))                      # 480 meses (set..ago)
+  Qliq.s <- serie - rep(Emm_ah, times = nah) / 1000 * area / dt
+  VU.sint[i] <- volume_util(Qliq.s, Qreg)
+}
+
+# ---- 6) Validação: estatísticas das séries geradas x observadas -------------------
+cat("\n--- Validação ---\n")
+est <- data.frame(
+  estatistica = c("Média anual (m3/s)", "Desvio-padrão anual (m3/s)", "Média mensal (m3/s)",
+                  "Desvio-padrão mensal (m3/s)", "Autocorrelação lag 1 (mensal)", "Mínimo mensal (m3/s)"),
+  observada = c(mean(Qah), sd(Qah), mean(M), sd(as.vector(t(M))), acf(as.vector(t(M)), plot = FALSE)$acf[2], min(M)),
+  gerada = c(mean(apply(Qano.sint, 1, mean)), mean(apply(Qano.sint, 1, sd)),
+             mean(apply(Qmes.sint, 1, mean)), mean(apply(Qmes.sint, 1, sd)),
+             mean(apply(Qmes.sint, 1, function(a) acf(as.vector(t(a)), plot = FALSE)$acf[2])),
+             mean(apply(Qmes.sint, 1, min))))
+print(est, digits = 4)
+mm.obs <- apply(M, 2, mean); mm.ger <- apply(Qmes.sint, 3, mean)
+sd.obs <- apply(M, 2, sd);   sd.ger <- apply(Qmes.sint, 3, function(a) mean(apply(a, 1, sd)))
+
+# ---- 7) Amostra de 1000 volumes úteis: distribuição e resultados ---------------------
+cat("\n--- Volumes úteis (Hm3) ---\n"); print(summary(VU.sint)); cat("dp:", round(sd(VU.sint), 1), "\n")
+cand <- suppressWarnings(list(LogNormal = fitdistr(VU.sint, "lognormal"), Gama = fitdistr(VU.sint, "gamma"),
+             Weibull = fitdistr(VU.sint, "weibull"), Normal = fitdistr(VU.sint, "normal")))
+cdf <- function(nome, x) switch(nome,
+  LogNormal = plnorm(x, cand$LogNormal$estimate[1], cand$LogNormal$estimate[2]),
+  Gama = pgamma(x, cand$Gama$estimate[1], cand$Gama$estimate[2]),
+  Weibull = pweibull(x, cand$Weibull$estimate[1], cand$Weibull$estimate[2]),
+  Normal = pnorm(x, cand$Normal$estimate[1], cand$Normal$estimate[2]))
+qfun <- function(nome, p) switch(nome,
+  LogNormal = qlnorm(p, cand$LogNormal$estimate[1], cand$LogNormal$estimate[2]),
+  Gama = qgamma(p, cand$Gama$estimate[1], cand$Gama$estimate[2]),
+  Weibull = qweibull(p, cand$Weibull$estimate[1], cand$Weibull$estimate[2]),
+  Normal = qnorm(p, cand$Normal$estimate[1], cand$Normal$estimate[2]))
+tab.aj <- data.frame(distribuicao = names(cand),
+                     AIC = sapply(cand, AIC), BIC = sapply(cand, BIC),
+                     KS_D = sapply(names(cand), function(n) ks.test(VU.sint, function(x) cdf(n, x))$statistic),
+                     q95 = sapply(names(cand), function(n) qfun(n, 0.95)))
+tab.aj <- tab.aj[order(tab.aj$AIC), ]; rownames(tab.aj) <- NULL; print(tab.aj, digits = 5)
+melhor <- tab.aj$distribuicao[1]; cat("Melhor distribuição paramétrica (menor AIC):", melhor, "\n")
+# O KS_D da melhor distribuição fica no limite do valor crítico (1,36/sqrt(1000) = 0,043) e o quantil de 95% ajustado
+# fica abaixo do intervalo do quantil empírico -> a cauda superior é subestimada. Adota-se a distribuição EMPÍRICA
+# (1000 valores) para os resultados e a distribuição ajustada fica como comparação.
+
+# (a) probabilidade de falha do volume útil estimado com a série histórica: P(VU > VU.hist)
+pf.emp <- mean(VU.sint > VU.hist); pf.aj <- 1 - cdf(melhor, VU.hist)
+# (b) quantil igualado ou superado com probabilidade de 5% (quantil de 95%)
+q95.emp <- quantile(VU.sint, 0.95, type = 7); q95.aj <- qfun(melhor, 0.95)
+boot <- replicate(2000, quantile(sample(VU.sint, replace = TRUE), 0.95))
+cat("\n(a) P(falha) com VU histórico (", round(VU.hist, 1), " Hm3): empírica = ", round(100 * pf.emp, 1),
+    "% | ", melhor, " = ", round(100 * pf.aj, 1), "%\n", sep = "")
+cat("(b) Quantil excedido com prob. 5%: empírico = ", round(q95.emp, 1), " Hm3 | ", melhor, " = ",
+    round(q95.aj, 1), " Hm3 | IC95% bootstrap do empírico: [", round(quantile(boot, .025), 1), ", ",
+    round(quantile(boot, .975), 1), "]\n", sep = "")
+
+# ---- 8) Gráficos e arquivos ----------------------------------------------------------
+dir.create("saida_tp4", showWarnings = FALSE)
+png("saida_tp4/Q2_serie_anual.png", width = 1000, height = 480, res = 120)
+plot(1966:2005, Qah, type = "o", pch = 16, col = "steelblue", xlab = "Ano hidrológico (início em setembro)",
+     ylab = "Vazão média anual (m³/s)", main = "Q2 - Vazões médias por ano hidrológico (set-ago)")
+abline(h = mean(Qah), lty = 2); dev.off()
+png("saida_tp4/Q2_acf_ajuste_anual.png", width = 1100, height = 460, res = 120); par(mfrow = c(1, 3))
+acf(Qah, main = "FAC da vazão anual"); pacf(Qah, main = "FACP da vazão anual")
+qqnorm(Y, main = "Q-Q normal de ln(Q anual)"); qqline(Y); par(mfrow = c(1, 1)); dev.off()
+png("saida_tp4/Q2_series_sinteticas.png", width = 1000, height = 520, res = 120)
+matplot(t(Qano.sint[1:100, ]), type = "l", lty = 1, col = "grey80", xlab = "Ano", ylab = "Vazão anual (m³/s)",
+        main = "Q2 - 100 das 1000 séries anuais geradas"); lines(Qah, col = "red", lwd = 2)
+legend("topright", c("Geradas", "Observada"), col = c("grey70", "red"), lwd = c(1, 2), bty = "n"); dev.off()
+png("saida_tp4/Q2_media_desvio_mensal.png", width = 1100, height = 460, res = 120); par(mfrow = c(1, 2))
+plot(1:12, mm.obs, type = "o", pch = 16, col = "red", xaxt = "n", ylim = range(mm.obs, mm.ger), xlab = "Mês", ylab = "m³/s",
+     main = "Médias mensais"); axis(1, 1:12, colnames(M)); lines(1:12, mm.ger, type = "o", pch = 1, col = "blue")
+legend("topright", c("Observada", "Gerada (média das 1000)"), col = c("red", "blue"), lty = 1, pch = c(16, 1), bty = "n", cex = .8)
+plot(1:12, sd.obs, type = "o", pch = 16, col = "red", xaxt = "n", ylim = range(sd.obs, sd.ger), xlab = "Mês", ylab = "m³/s",
+     main = "Desvios-padrão mensais"); axis(1, 1:12, colnames(M)); lines(1:12, sd.ger, type = "o", pch = 1, col = "blue")
+par(mfrow = c(1, 1)); dev.off()
+png("saida_tp4/Q2_histograma_VU.png", width = 1000, height = 520, res = 120)
+hist(VU.sint, breaks = 40, freq = FALSE, col = "lightblue", border = "white", xlab = "Volume útil (Hm³)",
+     main = "Q2 - Volumes úteis das 1000 séries sintéticas")
+curve(dlnorm(x, cand$LogNormal$estimate[1], cand$LogNormal$estimate[2]), add = TRUE, col = "darkblue", lwd = 2)
+abline(v = VU.hist, col = "red", lwd = 2); abline(v = q95.emp, col = "darkgreen", lwd = 2, lty = 2)
+legend("topright", c("Log-Normal ajustada", paste0("VU histórico = ", round(VU.hist)), paste0("Quantil 95% = ", round(q95.emp))),
+       col = c("darkblue", "red", "darkgreen"), lwd = 2, lty = c(1, 1, 2), bty = "n"); dev.off()
+png("saida_tp4/Q2_prob_VU.png", width = 1000, height = 520, res = 120)
+plot(sort(VU.sint), 1 - (1:nss) / (nss + 1), type = "s", xlab = "Volume útil (Hm³)", ylab = "Probabilidade de excedência",
+     main = "Q2 - Distribuição empírica e ajustada dos volumes úteis")
+curve(1 - plnorm(x, cand$LogNormal$estimate[1], cand$LogNormal$estimate[2]), add = TRUE, col = "blue", lwd = 2)
+abline(v = VU.hist, col = "red", lwd = 2); abline(h = c(pf.emp, 0.05), lty = 3)
+legend("topright", c("Empírica", "Log-Normal", "VU histórico"), col = c("black", "blue", "red"), lwd = c(1, 2, 2), bty = "n"); dev.off()
+
+write.csv(est, "saida_tp4/Q2_validacao.csv", row.names = FALSE)
+write.csv(tab.aj, "saida_tp4/Q2_ajuste_distribuicoes.csv", row.names = FALSE)
+write.csv(sel, "saida_tp4/Q2_selecao_modelo_anual.csv", row.names = FALSE)
+write.csv(data.frame(serie = 1:nss, VU_Hm3 = round(VU.sint, 2)), "saida_tp4/Q2_1000_volumes_uteis.csv", row.names = FALSE)
+
+# ---- 9) Sensibilidade: vazões anuais com memória (AR(1) em ln Q, phi = 0,229) -------------------
+# O phi estimado não é significativo, mas a autocorrelação de lag 1 amostral (0,31) está no limite da banda de 95%.
+# Como o volume útil depende de sequências de anos secos, verifica-se quanto o resultado muda se houver memória.
+gera_VU <- function(phi, nss = 1000) {
+  vu <- numeric(nss)
+  for (i in 1:nss) {
+    e <- rnorm(nah + 50, 0, sd.ln * sqrt(1 - phi^2)); y <- numeric(nah + 50); y[1] <- e[1]
+    for (t in 2:(nah + 50)) y[t] <- phi * y[t - 1] + e[t]
+    qa <- exp(mu.ln + y[51:(nah + 50)])                         # descarta 50 valores de aquecimento
+    serie <- as.vector(sapply(qa, desagrega))      # 12 x 40 -> série mensal ano a ano
+    vu[i] <- volume_util(serie - rep(Emm_ah, times = nah) / 1000 * area / dt, Qreg)
+  }
+  vu
+}
+VU.ar1 <- gera_VU(as.numeric(coef(f1)))
+sens <- data.frame(modelo_anual = c("Independente (adotado)", "AR(1), phi = 0,229"),
+                   VU_medio = c(mean(VU.sint), mean(VU.ar1)),
+                   P_falha_VUhist = c(pf.emp, mean(VU.ar1 > VU.hist)),
+                   Q95 = c(q95.emp, quantile(VU.ar1, .95)))
+cat("\n--- Sensibilidade à autocorrelação anual ---\n"); print(sens, digits = 5)
+write.csv(sens, "saida_tp4/Q2_sensibilidade.csv", row.names = FALSE)
+
+cat("\nArquivos salvos na pasta 'saida_tp4'.\n")
+
