@@ -1,0 +1,92 @@
+###############################################################################
+# 4º TRABALHO PRÁTICO – EHR806 Hidrologia Estocástica – Questão 1
+# Volume útil para regularizar 75% da afluência líquida média (simulação do reservatório)
+# Estação 40100000 – Porto Andorinhas (rio São Francisco)  |  set.seed(13679821)
+###############################################################################
+rm(list = ls())
+set.seed(13679821)
+
+# ---- 1) Leitura da série mensal (QM.csv: ANO;Jan;...;Dez;Anual) --------------
+arq_qm <- if (interactive()) file.choose() else "QM.csv"       # escolher o arquivo QM.csv
+QM <- read.csv(arq_qm, header = TRUE, sep = ";")
+stopifnot(all(c("Jan","Dez") %in% names(QM)))
+Q      <- as.matrix(QM[, c("Jan","Fev","Mar","Abr","Mai","Jun","Jul","Ago","Set","Out","Nov","Dez")])
+anos   <- nrow(Q)                                              # 41 anos
+Qcol   <- as.vector(t(Q))                                      # série em coluna: jan/1966 ... dez/2006
+nmeses <- length(Qcol)                                         # 492 meses
+
+# ---- 2) Dados do problema ----------------------------------------------------
+Emm    <- c(150,135,143,122,109,97,113,145,156,163,153,145)    # evaporação do lago (mm/mês), jan..dez
+area   <- 250 * 1e6                                            # área do lago (m²) – 250 km²
+dt     <- 30.4 * 24 * 3600                                     # mês de 30,4 dias em segundos (mesmo valor da planilha)
+
+# ---- 3) Afluência líquida mensal (m³/s) = Q - evaporação sobre o lago -------
+evap_m3s <- rep(Emm, times = anos) / 1000 * area / dt          # evaporação convertida em vazão (m³/s)
+Qliq     <- Qcol - evap_m3s
+Qliq.media <- mean(Qliq)
+Qreg       <- 0.75 * Qliq.media                                # demanda constante = 75% da afluência líquida média
+cat("Afluência bruta média  :", round(mean(Qcol), 2), "m3/s\n")
+cat("Afluência líquida média:", round(Qliq.media, 2), "m3/s\n")
+cat("Demanda (75%)          :", round(Qreg, 2), "m3/s\n")
+
+# ---- 4) Função de simulação do reservatório -----------------------------------
+# Reservatório inicialmente cheio. Volume armazenado (em relação ao NA máximo, que vale 0):
+#   S[t] = min( 0 , S[t-1] + (Qliq[t] - Qreg)*dt )     -> o que passa de 0 é vertido
+# O volume útil é o valor absoluto do menor volume armazenado: VU = -min(S)
+volume_util <- function(Qliq, Qreg, dt = 30.4 * 24 * 3600, retorna_S = FALSE) {
+  S <- numeric(length(Qliq)); s <- 0
+  for (t in seq_along(Qliq)) {
+    s <- min(0, s + (Qliq[t] - Qreg) * dt / 1e6)               # Hm³
+    S[t] <- s
+  }
+  if (retorna_S) return(S)
+  -min(S)
+}
+
+S      <- volume_util(Qliq, Qreg, dt, retorna_S = TRUE)        # volumes armazenados (Hm³, rel. ao NA máx.)
+VU.hist <- -min(S)
+mes.crit <- which.min(S)
+cat("\nVOLUME ÚTIL (série histórica):", round(VU.hist, 1), "Hm³\n")
+cat("Mês crítico (menor volume):", mes.crit, " -> ", 1966 + (mes.crit - 1) %/% 12, "/", (mes.crit - 1) %% 12 + 1, "\n")
+
+# Verificação independente: com o volume útil encontrado o reservatório não falha e com menos falha
+checa <- function(VU) {                                        # simula com capacidade VU, começa cheio, vertendo o excesso
+  v <- VU; falha <- 0
+  for (t in seq_along(Qliq)) {
+    v <- v + (Qliq[t] - Qreg) * dt / 1e6
+    if (v > VU) v <- VU
+    if (v < 0) { falha <- falha + 1; v <- 0 }
+  }
+  falha
+}
+cat("Meses de falha com VU          :", checa(VU.hist + 1e-6), "\n")
+cat("Meses de falha com VU - 1 Hm³  :", checa(VU.hist - 1), "\n")
+
+# ---- 5) Saídas ------------------------------------------------------------------
+dir.create("saida_tp4", showWarnings = FALSE)
+datas <- seq(as.Date("1966-01-01"), by = "month", length.out = nmeses)
+
+png("saida_tp4/Q1_afluencia_liquida.png", width = 1000, height = 520, res = 120)
+plot(datas, Qliq, type = "l", col = "steelblue", xlab = "Ano", ylab = "Vazão (m³/s)",
+     main = "Q1 - Afluência líquida mensal e demanda regularizada")
+abline(h = Qliq.media, lty = 2); abline(h = Qreg, col = "red", lwd = 2)
+legend("topright", c("Afluência líquida", "Média", "Demanda (75% da média)"),
+       col = c("steelblue", "black", "red"), lty = c(1, 2, 1), lwd = c(1, 1, 2), bty = "n", cex = .85)
+dev.off()
+
+png("saida_tp4/Q1_volume_armazenado.png", width = 1000, height = 520, res = 120)
+plot(datas, S, type = "l", col = "darkblue", xlab = "Ano", ylab = "Volume armazenado (Hm³)",
+     main = "Q1 - Volume armazenado (0 = reservatório cheio)")
+abline(h = -VU.hist, col = "red", lty = 2)
+points(datas[mes.crit], S[mes.crit], pch = 19, col = "red")
+legend("bottomleft", paste0("Volume útil = ", round(VU.hist, 1), " Hm³"), pch = 19, col = "red", bty = "n")
+dev.off()
+
+write.csv(data.frame(data = datas, Qbruta = Qcol, Qliquida = round(Qliq, 2), S_Hm3 = round(S, 2)),
+          "saida_tp4/Q1_balanco_mensal.csv", row.names = FALSE)
+write.csv(data.frame(item = c("Afluência bruta média (m3/s)", "Afluência líquida média (m3/s)",
+                              "Demanda 75% (m3/s)", "Volume útil (Hm3)"),
+                     valor = round(c(mean(Qcol), Qliq.media, Qreg, VU.hist), 2)),
+          "saida_tp4/Q1_resumo.csv", row.names = FALSE)
+cat("\nArquivos salvos na pasta 'saida_tp4'.\n")
+
